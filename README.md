@@ -58,3 +58,7 @@ To remove it, quit the app and drag it from the `Applications` folder in your ho
 ## Tests
 
 `swift test` needs Xcode. The tests only use temporary folders.
+
+## License
+
+Free for anyone to use, change and share under the [MIT License](LICENSE).
