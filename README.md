@@ -5,6 +5,12 @@ A small Mac app that shows what is filling up your storage and lets you clear it
 - **Everyday:** browser, Spotify, Slack and Teams caches, the Trash, old installers, large files, iPhone backups, and apps you no longer open.
 - **Developer:** npm, Bun, uv, Gradle, Xcode, Swift and Homebrew caches, Docker images, simulators and test browsers.
 
+| Everyday | Developer |
+|---|---|
+| ![The Everyday tab, listing caches, the Trash, old installers and large files](docs/everyday.png) | ![The Developer tab, listing package caches, simulators and Docker images](docs/developer.png) |
+
+<sub>Shown with sample data.</sub>
+
 ## Set it up
 
 You need macOS 14 or later.
