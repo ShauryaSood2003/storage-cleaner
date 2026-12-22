@@ -23,11 +23,24 @@ public struct Cleaner: Sendable {
 
     // MARK: What to show
 
-    public func items() -> [CleanItem] { Catalog.items + simulators() }
+    public func items() -> [CleanItem] {
+        let full = system.fullAccess()
+        return Catalog.items.filter { full || !$0.needsFullAccess } + simulators()
+    }
 
     func simulators() -> [CleanItem] {
-        let r = system.run("/usr/bin/xcrun", ["simctl", "list", "devices", "--json"], 30)
+        let r = listSimulators()
         return r.status == 0 ? Self.parseSimulators(r.stdout).map(\.item) : []
+    }
+
+    /// Without Xcode, calling xcrun makes macOS offer to install developer tools, so look for simctl first.
+    private func listSimulators() -> CommandResult {
+        let r = system.run("/usr/bin/xcode-select", ["-p"], 10)
+        let folder = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard r.status == 0, FileManager.default.isExecutableFile(atPath: folder + "/usr/bin/simctl") else {
+            return CommandResult(status: -1, stdout: "", stderr: "Xcode is not installed")
+        }
+        return system.run("/usr/bin/xcrun", ["simctl", "list", "devices", "--json"], 30)
     }
 
     struct Simulator { var item: CleanItem; var bytes: Int64; var state: String }
@@ -55,22 +68,37 @@ public struct Cleaner: Sendable {
     static let allowed = [".npm/_cacache", ".bun/install/cache", ".cache/uv", ".cache/puppeteer", ".gradle/caches",
                           "Library/Developer/Xcode/DerivedData", "Library/Caches/Google/Chrome",
                           "Library/Caches/BraveSoftware/Brave-Browser", "Library/Caches/org.swift.swiftpm",
-                          "Library/Caches/Homebrew/downloads", "Library/Caches/ms-playwright", "Library/Caches/Cypress"]
+                          "Library/Caches/Homebrew/downloads", "Library/Caches/ms-playwright", "Library/Caches/Cypress",
+                          "Library/Caches/Firefox/Profiles", "Library/Caches/Microsoft Edge", "Library/Caches/com.spotify.client",
+                          "Library/Caches/com.apple.Safari", "Library/Containers/com.apple.Safari/Data/Library/Caches",
+                          "Library/Containers/com.microsoft.teams2/Data/Library/Caches"] + Catalog.slackFolders
 
     /// Second check right before deleting: inside an allowed folder, and no symlink anywhere on the way.
     func validate(_ path: String) throws {
+        let relative = try plainPath(path)
+        guard Self.allowed.contains(where: { relative == $0 || relative.hasPrefix($0 + "/") }) else { throw CleanError.unsafePath(path) }
+    }
+
+    /// Something directly inside the Trash. It may itself be a link: removing a link leaves what it points to alone.
+    func validateTrash(_ path: String) throws {
+        let relative = try plainPath(path, allowFinalLink: true)
+        guard relative.hasPrefix(".Trash/"), relative.split(separator: "/").count == 2 else { throw CleanError.unsafePath(path) }
+    }
+
+    /// The path relative to home, if it is a plain path with no symlinks on the way.
+    func plainPath(_ path: String, allowFinalLink: Bool = false) throws -> String {
         let prefix = system.home + "/"
         guard system.home.hasPrefix("/"), system.home.count > 1, path.hasPrefix(prefix) else { throw CleanError.unsafePath(path) }
         let relative = String(path.dropFirst(prefix.count))
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
-        guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
-              Self.allowed.contains(where: { relative == $0 || relative.hasPrefix($0 + "/") }) else { throw CleanError.unsafePath(path) }
+        guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { throw CleanError.unsafePath(path) }
         var current = system.home
-        for part in parts {
+        for (i, part) in parts.enumerated() {
             current += "/" + part
             let type = try? FileManager.default.attributesOfItem(atPath: current)[.type] as? FileAttributeType
-            guard let type, type != .typeSymbolicLink else { throw CleanError.unsafePath(path) }
+            guard let type, type != .typeSymbolicLink || (allowFinalLink && i == parts.count - 1) else { throw CleanError.unsafePath(path) }
         }
+        return relative
     }
 
     func targets(_ item: CleanItem) -> [String] {
@@ -89,18 +117,32 @@ public struct Cleaner: Sendable {
                 walker.skipDescendants()
             }
             return found
-        case .look(let path):
+        case .contents(let folders):
+            return folders.flatMap(children)
+        case .trash:
+            return children(".Trash")
+        case .look(let path), .openApp(let path, _):
             return [system.home + "/" + path].filter { fm.fileExists(atPath: $0) }
         default: return []
         }
+    }
+
+    private func children(_ folder: String) -> [String] {
+        let full = system.home + "/" + folder
+        return ((try? FileManager.default.contentsOfDirectory(atPath: full)) ?? []).map { full + "/" + $0 }
     }
 
     // MARK: Size
 
     public func measure(_ item: CleanItem) -> Measurement {
         switch item.kind {
-        case .paths, .subfolders, .look:
-            let paths = targets(item)
+        case .paths, .subfolders, .look, .openApp, .contents, .trash:
+            var paths = targets(item)
+            if case .contents(let folders) = item.kind {
+                paths = folders.map { system.home + "/" + $0 }.filter { FileManager.default.fileExists(atPath: $0) }
+            } else if item.kind == .trash, !paths.isEmpty {
+                paths = [system.home + "/.Trash"]
+            }
             guard !paths.isEmpty else { return Measurement(bytes: 0) }
             let r = system.run("/usr/bin/du", ["-skxc"] + paths, 120)
             guard let last = r.stdout.split(separator: "\n").last,
@@ -109,7 +151,7 @@ public struct Cleaner: Sendable {
             }
             return Measurement(bytes: kb * 1024)
         case .simulator(let udid):
-            let r = system.run("/usr/bin/xcrun", ["simctl", "list", "devices", "--json"], 30)
+            let r = listSimulators()
             guard r.status == 0 else { return Measurement(bytes: nil, note: "Couldn't read simulators") }
             return Measurement(bytes: Self.parseSimulators(r.stdout).first { $0.item.kind == .simulator(udid: udid) }?.bytes ?? 0)
         case .dockerImages, .dockerVolumes:
@@ -124,10 +166,14 @@ public struct Cleaner: Sendable {
     }
 
     static func parseDocker(_ output: String) -> [String: Int64] {
-        struct Line: Decodable { var `Type`: String; var Size: String }
+        struct Line: Decodable { var `Type`: String; var Size: String; var Reclaimable: String? }
         var result: [String: Int64] = [:]
         for line in output.split(separator: "\n") {
-            if let l = try? JSONDecoder().decode(Line.self, from: Data(line.utf8)) { result[l.Type] = parseSize(l.Size) }
+            if let l = try? JSONDecoder().decode(Line.self, from: Data(line.utf8)) {
+                // For images, count only what clearing would free. Docker sometimes reports a negative number here.
+                let free = l.Type == "Images" ? l.Reclaimable?.split(separator: " ").first.map(String.init) : nil
+                result[l.Type] = parseSize(free.flatMap { $0.hasPrefix("-") ? nil : $0 } ?? l.Size)
+            }
         }
         return result
     }
@@ -153,11 +199,11 @@ public struct Cleaner: Sendable {
     public func blockers(_ item: CleanItem) -> [Blocker] {
         guard item.risk != .viewOnly else { return [] }
         if case .simulator(let udid) = item.kind {
-            let r = system.run("/usr/bin/xcrun", ["simctl", "list", "devices", "--json"], 30)
+            let r = listSimulators()
             let state = Self.parseSimulators(r.stdout).first { $0.item.kind == .simulator(udid: udid) }?.state
             return state == nil || state == "Shutdown" ? [] : [Blocker("the Simulator", "", bundleID: "com.apple.iphonesimulator")]
         }
-        if item.kind == .dockerImages { return [] }
+        if item.kind == .dockerImages || item.kind == .trash { return [] }
 
         let r = system.run("/bin/ps", ["-axww", "-o", "command="], 15)
         let processes = r.stdout.split(separator: "\n").map(String.init)
@@ -167,7 +213,7 @@ public struct Cleaner: Sendable {
         var found = item.blockers.filter { b in processes.contains { $0.range(of: b.pattern, options: .regularExpression) != nil } }
         let roots: [String]
         switch item.kind {
-        case .paths(let p): roots = p
+        case .paths(let p), .contents(let p): roots = p
         case .subfolders(let root, _): roots = [root]
         default: roots = []
         }
@@ -185,11 +231,12 @@ public struct Cleaner: Sendable {
         guard blocking.isEmpty else { throw CleanError.blocked(blocking.map(\.label)) }
 
         switch item.kind {
-        case .paths, .subfolders:
+        case .paths, .subfolders, .contents, .trash:
             let paths = targets(item)
-            try paths.forEach(validate)   // check all of them before touching any
-            for path in paths {
-                let r = system.run("/bin/rm", ["-rf", "--", path], nil)
+            // Check all of them before touching any.
+            for path in paths { if item.kind == .trash { try validateTrash(path) } else { try validate(path) } }
+            for start in stride(from: 0, to: paths.count, by: 100) {
+                let r = system.run("/bin/rm", ["-rf", "--"] + paths[start..<min(start + 100, paths.count)], nil)
                 guard r.status == 0 else { throw CleanError.failed("Some files couldn't be deleted. \(firstLine(r.stderr))") }
             }
         case .dockerImages:
@@ -200,7 +247,7 @@ public struct Cleaner: Sendable {
         case .simulator(let udid):
             let r = system.run("/usr/bin/xcrun", ["simctl", "erase", udid], 120)
             guard r.status == 0 else { throw CleanError.failed("The simulator couldn't be erased. \(firstLine(r.stderr))") }
-        case .dockerVolumes, .look:
+        case .dockerVolumes, .look, .openApp:
             throw CleanError.notAllowed
         }
     }

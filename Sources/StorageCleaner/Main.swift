@@ -8,7 +8,8 @@ import StorageCore
         if args.contains("--scan") {
             printScan()
         } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
-            snapshot(to: args[i + 1])
+            func value(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+            snapshot(to: args[i + 1], home: value("--home"), tab: value("--tab").flatMap(Audience.init) ?? .everyday)
         } else {
             StorageCleanerApp.main()
         }
@@ -24,14 +25,19 @@ import StorageCore
     }
 
     /// Saves a picture of the window, for checking the layout. Deletes nothing.
-    @MainActor static func snapshot(to path: String) {
+    /// With --home it shows a sample folder instead of the user's own files.
+    @MainActor static func snapshot(to path: String, home: String?, tab: Audience) {
+        var system = System.live
+        if let home { system.home = home; system.appFolders = [home + "/Applications"]; system.fullAccess = { true } }
+        let cleaner = Cleaner(system: system)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let model = Model()
+        let model = Model(cleaner: cleaner, tab: tab)
         Task { @MainActor in
             await model.scan()
+            if home != nil { await model.findFiles() }
             let view = NSHostingView(rootView: ContentView(model: model).background(Color(nsColor: .windowBackgroundColor)))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 820), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: home == nil ? 820 : 1500), styleMask: [.titled], backing: .buffered, defer: false)
             window.contentView = view
             window.layoutIfNeeded()
             try? await Task.sleep(for: .seconds(1))

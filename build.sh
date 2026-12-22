@@ -22,10 +22,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>StorageCleaner</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.1</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSDownloadsFolderUsageDescription</key><string>Storage Cleaner looks for large files here. Nothing is moved unless you choose it.</string>
+<key>NSDesktopFolderUsageDescription</key><string>Storage Cleaner looks for large files here. Nothing is moved unless you choose it.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>Storage Cleaner looks for large files here. Nothing is moved unless you choose it.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP"

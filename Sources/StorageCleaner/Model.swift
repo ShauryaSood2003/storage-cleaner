@@ -24,15 +24,32 @@ func inBackground<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
     @Published var disk = DiskSpace.current()
     @Published var scanning = false
     @Published var clearing: Set<String> = []
+    @Published var quitting: Set<String> = []
     @Published var message: String?
-    let cleaner = Cleaner()
+    @Published var tab: Audience { didSet { UserDefaults.standard.set(tab.rawValue, forKey: "tab"); message = nil } }
+    @Published var fullAccess = false
+    @Published var backups: [FoundFile] = []
+    @Published var unusedApps: [FoundFile] = []
+    @Published var leftovers: [FoundFile] = []
+
+    enum FileSearch { case notStarted, looking, done }
+    @Published var fileSearch = FileSearch.notStarted
+    @Published var files: [FoundFile] = []
+    @Published var unreadable: [String] = []
+    @Published var moving = false
+    let cleaner: Cleaner
+
+    init(cleaner: Cleaner = Cleaner(), tab: Audience? = nil) {
+        self.cleaner = cleaner
+        self.tab = tab ?? UserDefaults.standard.string(forKey: "tab").flatMap(Audience.init) ?? .everyday
+    }
 
     var isLow: Bool { (disk?.free ?? .max) < Self.lowSpace }
-    var busy: Bool { scanning || !clearing.isEmpty }
+    var busy: Bool { scanning || moving || fileSearch == .looking || !clearing.isEmpty }
     func rows(_ risk: Risk) -> [Row] {
-        rows.filter { $0.item.risk == risk && !$0.isClean }.sorted { ($0.bytes ?? 0) > ($1.bytes ?? 0) }
+        rows.filter { $0.item.audience == tab && $0.item.risk == risk && !$0.isClean }.sorted { ($0.bytes ?? 0) > ($1.bytes ?? 0) }
     }
-    var cleanNames: [String] { rows.filter { $0.isClean && $0.item.risk != .viewOnly }.map(\.item.name) }
+    var cleanNames: [String] { rows.filter { $0.isClean && $0.item.audience == tab && $0.item.risk != .viewOnly }.map(\.item.name) }
     /// Safe items that can be cleared right now.
     var ready: [Row] { rows(.safe).filter { $0.blockers.isEmpty && ($0.bytes ?? 0) > 0 } }
 
@@ -52,6 +69,42 @@ func inBackground<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
             for await row in group { fresh.append(row); next() }
         }
         rows = fresh
+        let found = await inBackground { (cleaner.system.fullAccess(), cleaner.backups(), cleaner.unusedApps(), cleaner.leftovers()) }
+        (fullAccess, backups, unusedApps, leftovers) = found
+    }
+
+    /// Started by the user, because macOS may ask for permission to look in these folders.
+    func findFiles() async {
+        guard !busy else { return }
+        fileSearch = .looking
+        let cleaner = cleaner
+        let found = await inBackground { cleaner.userFiles() }
+        (files, unreadable) = (found.files, found.unreadable)
+        fileSearch = .done
+    }
+
+    func moveToTrash(_ chosen: [FoundFile]) async {
+        guard !busy else { return }
+        moving = true
+        defer { moving = false }
+        let cleaner = cleaner
+        let results = await inBackground {
+            chosen.map { file -> (FoundFile, String?) in
+                do { try cleaner.moveToTrash(file); return (file, nil) } catch { return (file, error.localizedDescription) }
+            }
+        }
+        let moved = results.filter { $0.1 == nil }.map(\.0), ids = Set(moved.map(\.id))
+        files.removeAll { ids.contains($0.id) }
+        backups.removeAll { ids.contains($0.id) }
+        var parts: [String] = []
+        if !moved.isEmpty {
+            parts.append("Moved \(formatBytes(moved.map(\.bytes).reduce(0, +))) to the Trash. Empty the Trash to free the space.")
+        }
+        if let error = results.compactMap(\.1).first { parts.append("\(results.count - moved.count) not moved: \(error)") }
+        message = parts.joined(separator: " ")
+        if let trash = Catalog.items.first(where: { $0.id == "trash" }), let i = rows.firstIndex(where: { $0.id == "trash" }) {
+            rows[i] = await Self.load(trash, cleaner)
+        }
     }
 
     nonisolated static func load(_ item: CleanItem, _ cleaner: Cleaner) async -> Row {
@@ -85,6 +138,8 @@ func inBackground<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         guard !busy else { return }
         disk = DiskSpace.current()
         let cleaner = cleaner, items = rows.map(\.item)
+        // Permission was just given in System Settings, so look again.
+        if !rows.isEmpty, await inBackground({ cleaner.system.fullAccess() }) != fullAccess { return await scan() }
         let found = await inBackground { items.map { ($0.id, cleaner.blockers($0)) } }
         for (id, blockers) in found {
             if let i = rows.firstIndex(where: { $0.id == id }) { rows[i].blockers = blockers }
@@ -92,8 +147,10 @@ func inBackground<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
     }
 
     /// Same as choosing Quit in the app's own menu. Never forced.
-    func quit(_ blocker: Blocker) async {
+    func quit(_ blocker: Blocker, for row: String) async {
         guard let id = blocker.bundleID else { return }
+        quitting.insert(row)
+        defer { quitting.remove(row) }
         NSRunningApplication.runningApplications(withBundleIdentifier: id).forEach { $0.terminate() }
         for _ in 0..<10 {
             try? await Task.sleep(for: .seconds(1))

@@ -14,9 +14,31 @@ public struct System: Sendable {
     public typealias Run = @Sendable (_ tool: String, _ args: [String], _ timeout: TimeInterval?) -> CommandResult
     public var home: String
     public var run: Run
-    public init(home: String, run: @escaping Run) { self.home = home; self.run = run }
+    /// True when the user has given the app Full Disk Access.
+    public var fullAccess: @Sendable () -> Bool
+    /// Moves one file to the Trash, where it can be put back.
+    public var trash: @Sendable (URL) throws -> Void
+    public var appFolders: [String]
 
-    public static let live = System(home: NSHomeDirectory(), run: runCommand)
+    public init(home: String, appFolders: [String] = [], run: @escaping Run,
+                fullAccess: @escaping @Sendable () -> Bool, trash: @escaping @Sendable (URL) throws -> Void) {
+        self.home = home; self.appFolders = appFolders; self.run = run; self.fullAccess = fullAccess; self.trash = trash
+    }
+
+    public static let live = System(
+        home: NSHomeDirectory(), appFolders: ["/Applications", NSHomeDirectory() + "/Applications"], run: runCommand,
+        fullAccess: { canList(["/.Trash", "/Library/Safari", "/Library/Messages"].map { NSHomeDirectory() + $0 }) },
+        trash: { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) })
+}
+
+/// macOS refuses to list these folders without Full Disk Access, and does so without showing a prompt.
+private func canList(_ folders: [String]) -> Bool {
+    for folder in folders {
+        do { _ = try FileManager.default.contentsOfDirectory(atPath: folder); return true }
+        catch let error as NSError where error.code == NSFileReadNoSuchFileError { continue }
+        catch { return false }
+    }
+    return false
 }
 
 private final class Box: @unchecked Sendable { var data = Data() }

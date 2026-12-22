@@ -1,24 +1,37 @@
 import SwiftUI
 import StorageCore
 
+/// Kept in an object because SwiftUI's @State needs full Xcode to build, not just the command line tools.
+@MainActor final class Prompt: ObservableObject {
+    @Published var pending: [Row] = []
+    @Published var confirming = false
+}
+
 struct ContentView: View {
     @ObservedObject var model: Model
-    @State private var pending: [Row] = []
-    @State private var confirming = false
+    @StateObject private var prompt = Prompt()
+    private var pending: [Row] { prompt.pending }
 
     var body: some View {
         VStack(spacing: 0) {
             header.padding(20)
+            Picker("Show", selection: $model.tab) {
+                Text("Everyday").tag(Audience.everyday)
+                Text("Developer").tag(Audience.developer)
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280).padding(.bottom, 12)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     if model.rows.isEmpty {
                         ProgressView("Looking for space to clear…").frame(maxWidth: .infinity).padding(.top, 80)
                     } else {
+                        if model.tab == .everyday && !model.fullAccess { AccessBanner() }
                         section("Safe to clear", "These come back by themselves when needed.", .safe)
                         section("Check before clearing", "You lose something, or need to set it up again.", .careful)
+                        if model.tab == .everyday { EverydayFiles(model: model) }
                         section("Only for viewing", "Your own data. This app never deletes it.", .viewOnly)
-                        if !model.cleanNames.isEmpty {
+                        if model.tab == .developer && !model.cleanNames.isEmpty {
                             Text("Already clean: " + model.cleanNames.joined(separator: ", "))
                                 .font(.callout).foregroundStyle(.secondary)
                         }
@@ -28,7 +41,7 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 560, minHeight: 480)
-        .alert(title, isPresented: $confirming) {
+        .alert(title, isPresented: $prompt.confirming) {
             Button("Clear", role: .destructive) { let rows = pending; Task { await model.clear(rows) } }
             Button("Cancel", role: .cancel) {}
         } message: { Text(details) }
@@ -46,7 +59,7 @@ struct ContentView: View {
         if pending.count == 1 { return "Up to \(size). \(pending[0].item.effect)" }
         return "Up to \(size): \(pending.map(\.item.name).joined(separator: ", ")). These come back by themselves when needed."
     }
-    private func ask(_ rows: [Row]) { pending = rows; confirming = true }
+    private func ask(_ rows: [Row]) { prompt.pending = rows; prompt.confirming = true }
 
     @ViewBuilder private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -102,7 +115,6 @@ struct RowView: View {
     let row: Row
     @ObservedObject var model: Model
     let clear: () -> Void
-    @State private var quitting = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -128,18 +140,23 @@ struct RowView: View {
     }
 
     @ViewBuilder private var action: some View {
-        if model.clearing.contains(row.id) || quitting {
+        if model.clearing.contains(row.id) || model.quitting.contains(row.id) {
             ProgressView().controlSize(.small)
         } else if case .look(let path) = row.item.kind {
             Button("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: NSHomeDirectory() + "/" + path)])
             }
+        } else if case .openApp(_, let bundleID) = row.item.kind {
+            Button("Open App") {
+                if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                    NSWorkspace.shared.openApplication(at: app, configuration: .init())
+                }
+            }
         } else if row.item.risk == .viewOnly || row.bytes == nil {
             EmptyView()
         } else if let app = row.blockers.first(where: { $0.bundleID != nil }) {
             Button("Quit \(app.label == "Google Chrome" ? "Chrome" : app.label)") {
-                quitting = true
-                Task { await model.quit(app); quitting = false }
+                Task { await model.quit(app, for: row.id) }
             }
         } else {
             Button("Clear…", action: clear).disabled(model.busy || !row.blockers.isEmpty)
